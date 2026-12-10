@@ -237,6 +237,46 @@ if ($args.Count -gt 0) {
     }
 }
 
+# PowerShell ConvertTo-Json writes one account as "{...}" instead of "[{...}]".
+# A bare object has no .Count, so account menus skip it. Always keep a real list.
+function ConvertTo-AccountList {
+    param($Accounts)
+
+    $list = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $Accounts) {
+        foreach ($account in $Accounts) {
+            if ($null -ne $account) {
+                [void]$list.Add($account)
+            }
+        }
+    }
+    return ,$list
+}
+
+function Save-GitHubAccounts {
+    param(
+        $Accounts,
+        [string]$Path = "$env:USERPROFILE\.gitgo\accounts.json"
+    )
+
+    $list = ConvertTo-AccountList $Accounts
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path $directory)) {
+        New-Item -ItemType Directory -Path $directory | Out-Null
+    }
+
+    if ($list.Count -eq 0) {
+        Set-Content -Path $Path -Value "[]" -Encoding UTF8
+        return
+    }
+
+    $pieces = foreach ($account in $list) {
+        ($account | ConvertTo-Json -Depth 3).TrimEnd()
+    }
+    $json = "[" + [Environment]::NewLine + ($pieces -join ("," + [Environment]::NewLine)) + [Environment]::NewLine + "]"
+    Set-Content -Path $Path -Value $json -Encoding UTF8
+}
+
 # Function to read configured GitHub accounts from ~/.gitgo/accounts.json
 function Get-GitHubAccounts {
     $accounts = Get-AccountsFromJSON
@@ -245,7 +285,7 @@ function Get-GitHubAccounts {
         Write-Host "   → Run 'gitgo setup' to configure your GitHub tokens and accounts." -ForegroundColor Yellow
         throw "No GitHub accounts found"
     }
-    return $accounts
+    return ,$accounts
 }
 
 # Function to read accounts from accounts.json file
@@ -261,7 +301,7 @@ function Get-AccountsFromJSON {
     
     try {
         $accountsContent = Get-Content $accountsConfigPath -Raw
-        $accounts = $accountsContent | ConvertFrom-Json
+        $accounts = ConvertTo-AccountList ($accountsContent | ConvertFrom-Json)
         
         if ($accounts.Count -eq 0) {
             throw "No GitHub accounts found in configuration"
@@ -274,7 +314,7 @@ function Get-AccountsFromJSON {
             }
         }
         
-        return $accounts
+        return ,$accounts
     } catch {
         Write-Host "`n❌ Error reading accounts configuration: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "   → The accounts.json file may be corrupted. Try running 'gitgo setup' again." -ForegroundColor Yellow
@@ -329,15 +369,15 @@ function Set-GitHubTokens {
         }
         
         # Load existing accounts if any
-        $existingAccounts = @()
+        $existingAccounts = ConvertTo-AccountList $null
         $accountsConfigPath = "$gitgoDir\accounts.json"
         if (Test-Path $accountsConfigPath) {
             try {
                 $existingAccountsContent = Get-Content $accountsConfigPath -Raw
-                $existingAccounts = $existingAccountsContent | ConvertFrom-Json
+                $existingAccounts = ConvertTo-AccountList ($existingAccountsContent | ConvertFrom-Json)
             } catch {
                 Write-Host "⚠️ Could not load existing accounts. Starting fresh."
-                $existingAccounts = @()
+                $existingAccounts = ConvertTo-AccountList $null
             }
         }
         
@@ -401,12 +441,38 @@ function Set-GitHubTokens {
                 $token.Dispose()
                 continue
             }
+
+            # Confirm the token with GitHub before anything is saved
+            $tokenCheck = Test-GitHubTokenScopes -Token $tokenPlain -AccountName $accountType
+            if (-not $tokenCheck.Valid -or -not $tokenCheck.User.login) {
+                Write-Host "❌ Account '$accountType' was not saved. The token was rejected by GitHub."
+                $token.Dispose()
+                $tokenPlain = $null
+                continue
+            }
+
+            $apiLogin = [string]$tokenCheck.User.login
+            if ([string]::IsNullOrWhiteSpace($username)) {
+                $username = $apiLogin
+                Write-Host "   → GitHub username set from token: $apiLogin"
+            } elseif ($username -ne $apiLogin) {
+                Write-Host "⚠️ Username '$username' does not match this token's GitHub user '$apiLogin'."
+                Write-Host "   → Using '$apiLogin' so Git operations authenticate as the token owner."
+                $username = $apiLogin
+            } else {
+                Write-Host "   → Token owner confirmed: $apiLogin"
+            }
+
+            if ([string]::IsNullOrWhiteSpace($localGitName)) {
+                $localGitName = if ($tokenCheck.User.name) { [string]$tokenCheck.User.name } else { $username }
+            }
             
             $alias = "github-" + ($accountType.ToLower().Trim() -replace '[^a-z0-9]', '_')
             $envVar = "GITHUB_$($alias.ToUpper().Replace('-', '_'))_TOKEN"
             
             # Store token in environment variable
             [Environment]::SetEnvironmentVariable($envVar, $tokenPlain, "User")
+            Set-Item -Path "Env:$envVar" -Value $tokenPlain
             $tokens[$envVar] = $tokenPlain
             
             # Create account object
@@ -415,7 +481,7 @@ function Set-GitHubTokens {
                 name = $accountType
                 username = $username
                 email = $email
-                gitName = if ([string]::IsNullOrWhiteSpace($localGitName)) { $username } else { $localGitName }
+                gitName = $localGitName
                 tokenEnvVar = $envVar
             }
             
@@ -429,7 +495,7 @@ function Set-GitHubTokens {
             
             # Save to JSON after each account (incremental save)
             $allAccounts.Add($newAccount) | Out-Null # Add the newly created account to the ArrayList
-            $allAccounts | ConvertTo-Json -Depth 3 | Set-Content -Path $accountsConfigPath -Encoding UTF8
+            Save-GitHubAccounts -Accounts $allAccounts -Path $accountsConfigPath
             Write-Host "💾 Account information saved to configuration file."
         }
         
@@ -496,7 +562,7 @@ function Update-AccountInformation {
                     $selectedAccount.gitName = if ([string]::IsNullOrWhiteSpace($newGitName)) { $newUsername } else { $newGitName }
                     
                     # Save updated configuration
-                    $accounts | ConvertTo-Json -Depth 3 | Set-Content -Path "$env:USERPROFILE\.gitgo\accounts.json" -Encoding UTF8
+                    Save-GitHubAccounts -Accounts $accounts
                     
                     Write-Host "`n✅ Account information updated successfully!"
                     Write-Host "   → GitHub Username: $newUsername"
@@ -686,7 +752,7 @@ function Remove-GitHubAccounts {
                                 # Save updated accounts to JSON
                                 $gitgoDir = "$env:USERPROFILE\.gitgo"
                                 $accountsConfigPath = "$gitgoDir\accounts.json"
-                                $accounts | ConvertTo-Json -Depth 3 | Set-Content -Path $accountsConfigPath -Encoding UTF8
+                                Save-GitHubAccounts -Accounts $accounts -Path $accountsConfigPath
                                 
                                 Write-Host "✅ Account '$($selectedAccount.name)' deleted successfully!"
                                 Write-Host "   → Removed from configuration"
@@ -785,7 +851,7 @@ function Test-GitHubTokenScopes {
         }
         
         # Get user info and token scopes
-        $response = Invoke-WebRequest -Uri "https://api.github.com/user" -Method Get -Headers $headers -TimeoutSec 10
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "https://api.github.com/user" -Method Get -Headers $headers -TimeoutSec 10
         $userInfo = $response.Content | ConvertFrom-Json
         $scopesHeader = Get-WebHeaderValue -Headers $response.Headers -Name 'X-OAuth-Scopes'
         $scopes = if ($scopesHeader) { $scopesHeader -split ', ' | Where-Object { $_ } } else { @() }
@@ -853,7 +919,12 @@ function Test-GitHubTokenScopes {
             $requiredScopes = @("repo", "delete_repo", "user")
             $missingScopes = @()
             foreach ($required in $requiredScopes) {
-                if ($required -notin $scopes -and ($required -eq "repo" -and "public_repo" -notin $scopes)) {
+                $scopeList = @($scopes)
+                $hasScope = $scopeList -contains $required
+                if (-not $hasScope -and $required -eq "repo") {
+                    $hasScope = $scopeList -contains "public_repo"
+                }
+                if (-not $hasScope) {
                     $missingScopes += $required
                 }
             }
@@ -865,14 +936,21 @@ function Test-GitHubTokenScopes {
                 Write-Host "✅ All required scopes are present"
             }
         } else {
-            Write-Host "   → No scopes found or token has full access"
+            Write-Host "   → GitHub did not return classic token scopes."
+            Write-Host "   → Fine-grained tokens still work when this user lookup succeeds."
         }
         
-        return $true
+        return [PSCustomObject]@{
+            Valid = $true
+            User = $userInfo
+        }
     } catch {
         Write-Host "❌ $AccountName token is invalid or expired"
         Write-Host "   → Error: $($_.Exception.Message)"
-        return $false
+        return [PSCustomObject]@{
+            Valid = $false
+            User = $null
+        }
     }
 }
 
@@ -1664,7 +1742,7 @@ if ($action -in @("clone", "push", "pull", "addremote", "delremote", "remotelist
                     $accountToUpdate.username = $githubUser
                     $accountToUpdate.email = $gitEmail
                     if ($gitName) { $accountToUpdate.gitName = $gitName }
-                    $accounts | ConvertTo-Json -Depth 3 | Set-Content -Path "$env:USERPROFILE\.gitgo\accounts.json" -Encoding UTF8
+                    Save-GitHubAccounts -Accounts $accounts
                     Write-Host "✅ Account information updated and saved for future use." -ForegroundColor Green
                 }
             } catch {
